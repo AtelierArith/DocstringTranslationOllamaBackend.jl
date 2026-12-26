@@ -24,11 +24,16 @@ $ ollama --version
 ollama version is 0.4.2
 ```
 
-By default, We use local LLM model as [gemma2:9b](https://ollama.com/library/gemma2:9b). Therefore, please pull the model in advance. Namely:
+To download the default model in advance, run the following command.
 
 ```sh
-$ ollama pull gemma2:9b
+$ ollama pull translategemma:4b
 ```
+
+To use a separately managed server, set `OLLAMA_AUTOSTART=false` before
+loading the package. This skips both server startup and automatic model
+downloads. Set `OLLAMA_BASE_URL` to the server URL if it differs from
+`http://localhost:11434`.
 
 ## Usage
 
