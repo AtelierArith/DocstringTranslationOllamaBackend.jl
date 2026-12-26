@@ -10,7 +10,7 @@ using HTTP
 using JSON3
 using ProgressMeter
 
-const OLLAMA_BASE_URL = get(ENV, "OLLAMA_BASE_URL", "http://localhost:11434")
+ollama_url(endpoint) = rstrip(get(ENV, "OLLAMA_BASE_URL", "http://localhost:11434"), '/') * "/api/" * endpoint
 const DEFAULT_MODEL = Ref{String}("translategemma:4b")
 const DEFAULT_LANG = Ref{String}("English")
 
@@ -20,7 +20,7 @@ export listmodel, switchmodel!
 function delete_model!(model)
     try
         res = HTTP.delete(
-            joinpath(OLLAMA_BASE_URL, "api", "delete"),
+            ollama_url("delete"),
             Dict("Content-Type" => "application/json", "Accept" => "application/json"),
             Dict("model" => model) |> JSON3.write,
         )
@@ -35,60 +35,65 @@ function delete_model!(model)
     end
 end
 
+# Ollama sends one JSON object per line. Network reads can split a line
+# anywhere, including in the middle of a UTF-8 character.
+function read_stream(consume, io)
+    line = IOBuffer()
+    function consume_line()
+        text = strip(String(take!(line)))
+        isempty(text) && return false
+        item = JSON3.read(text)
+        haskey(item, :error) && error("Ollama: ", item.error)
+        return consume(item)
+    end
+    while !eof(io)
+        for byte in readavailable(io)
+            if byte == 0x0a
+                consume_line() && return
+            else
+                write(line, byte)
+            end
+        end
+    end
+    consume_line() && return
+    throw(EOFError())
+end
+
+function post_stream(consume, endpoint, payload)
+    headers = ["Content-Type" => "application/json", "Accept" => "application/x-ndjson"]
+    HTTP.open("POST", ollama_url(endpoint), headers) do io
+        write(io, JSON3.write(payload))
+        HTTP.closewrite(io)
+        response = HTTP.startread(io)
+        response.status == 200 || error("Ollama HTTP status ", response.status)
+        read_stream(consume, io)
+    end
+end
+
 function pull_model(model, out::IO = stdout)
     @info "Pulling" model
-
-    buf = PipeBuffer()
-    t = @async HTTP.post(
-        joinpath(OLLAMA_BASE_URL, "api", "pull"),
-        Dict("Content-Type" => "application/json", "Accept" => "application/json"),
-        Dict("model" => model, "insecure" => false, "stream" => true) |> JSON3.write,
-        response_stream = buf,
-    )
-
-    function model_receiver(c::Channel)
-        chunk = ""
-        while true
-            if eof(buf)
-                sleep(0.125)
-            else
-                chunk = readline(buf, keep = true)
-                json_part = JSON3.read(chunk)
-                json_part[:status] == "success" && break
-                put!(c, json_part)
-                chunk = ""
-            end
+    payload = Dict("model" => model, "insecure" => false, "stream" => true)
+    current_digest = nothing
+    progress = nothing
+    post_stream("pull", payload) do item
+        if item.status == "success"
+            isnothing(progress) || finish!(progress)
+            return true
         end
-    end
-
-    chunks = Channel(model_receiver)
-    parts = String[]
-    current_digest = ""
-    p = Progress(1)
-    for json in chunks
-        # @show json
-        occursin("pulling manifest", json[:status]) && continue
-        if occursin("pulling", json[:status])
-            digest = json[:status]
-            if current_digest != digest
-                # update digest
-                current_digest = digest
-                finish!(p)
-                @debug "pulling:" current_digest
-                # update Progress object
-                p = Progress(json[:total]; desc = current_digest)
-            else
-                sleep(0.1)
-                haskey(json, :completed) && update!(p, json[:completed])
+        if haskey(item, :total) && haskey(item, :digest)
+            if current_digest != item.digest
+                isnothing(progress) || finish!(progress)
+                current_digest = item.digest
+                progress = Progress(item.total; desc = item.status, output = out)
             end
+            haskey(item, :completed) && update!(progress, item.completed)
         end
+        return false
     end
-    wait(t)
-    @debug "Done"
 end
 
 function listmodel()
-    res = HTTP.get(joinpath(OLLAMA_BASE_URL, "api", "tags"))
+    res = HTTP.get(ollama_url("tags"))
     json_body = JSON3.read(res.body)
     @assert haskey(json_body, :models)
     name_size = map(sort(json_body[:models], lt = (x, y) -> x[:size] < y[:size])) do obj
@@ -205,7 +210,8 @@ function revertlang!()
 end
 
 function switchmodel!(model::Union{String,Symbol})
-    @info "Switing model to $(model)"
+    model = String(model)
+    @info "Switching model to $(model)"
     if model ∉ keys(listmodel())
         pull_model(model)
     end
@@ -250,7 +256,7 @@ function translate_with_ollama(
 )
     prompt = system_promptfn(language)
     chat_response = HTTP.post(
-        joinpath(OLLAMA_BASE_URL, "api", "chat"),
+        ollama_url("chat"),
         Dict("Content-Type" => "application/json", "Accept" => "application/json"),
         Dict(
             "model" => model,
@@ -276,74 +282,36 @@ function translate_with_ollama_streaming(
     model::String = default_model(),
     system_promptfn::Function = default_system_promptfn,
 )
-    buf = PipeBuffer()
-    prompt = system_promptfn(language)
-    t = @async HTTP.post(
-        joinpath(OLLAMA_BASE_URL, "api", "chat"),
-        Dict("Content-Type" => "application/json", "Accept" => "application/json"),
-        Dict(
-            "model" => model,
-            "messages" => [
-                Dict("role" => "system", "content" => prompt)
-                Dict("role" => "user", "content" => "$(doc)")
-            ],
-            "tools" => [],
-            "stream" => true,
-        ) |> JSON3.write,
-        response_stream = buf,
+    payload = Dict(
+        "model" => model,
+        "messages" => [
+            Dict("role" => "system", "content" => system_promptfn(language)),
+            Dict("role" => "user", "content" => string(doc)),
+        ],
+        "tools" => [],
+        "stream" => true,
     )
-
-    errormonitor(t)
-
-    function sse_receiver(c::Channel)
-        chunk = ""
-        while true
-            if eof(buf)
-                sleep(0.125)
-            else
-                chunk = readline(buf, keep = true)
-                if true
-                    json_part = JSON3.read(chunk)
-                    put!(c, json_part)
-                    json_part.done && break
-                    chunk = ""
-                end
-            end
-        end
-    end
-
-    chunks = Channel(sse_receiver)
-    msg_json = JSON3.Object()
-    parts = String[]
-    for json in chunks
-        if !json.done
-            text = hasproperty(json, :response) ? json.response : json.message.content
-            write(stdout, text)
-            push!(parts, text)
+    parts = IOBuffer()
+    post_stream("chat", payload) do item
+        text = if haskey(item, :message)
+            item.message.content
+        elseif haskey(item, :response)
+            item.response
+        elseif item.done
+            ""
         else
-            write(stdout, "\n")
-            msg_dict = copy(json)
-            if hasproperty(json, :response)
-                msg_dict[:response] = join(parts)
-            else
-                msg_dict[:message][:content] = join(parts)
-            end
-            msg_json = msg_dict |> JSON3.write |> JSON3.read
+            error("Missing content in Ollama chat response")
         end
+        print(text)
+        write(parts, text)
+        return item.done
     end
-
-    wait(t)
-    content = msg_json[:message][:content]
-    # Post processing
-    # The content may contains $$ ... $$
-    docstr = postprocess_content(content)
-    return Markdown.parse(docstr)
+    println()
+    return Markdown.parse(postprocess_content(String(take!(parts))))
 end
 
 function __init__()
-    #@info "Launch ollama with \"ollama ls\" command"
-    #read(`ollama ls`)
-    # launch ollama
+    get(ENV, "OLLAMA_AUTOSTART", "true") == "false" && return
     @info "Launch ollama with \"ollama serve\" command"
 
     outbuf = IOBuffer()
